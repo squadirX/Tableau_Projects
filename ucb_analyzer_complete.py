@@ -8,6 +8,7 @@ import imaplib
 import sqlite3
 import getpass
 import webbrowser
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -97,7 +98,7 @@ TOP30_US_MEGA_CAP = [
 
 MACRO_CARDS = [
     {"id": "mkt-gold", "title": "Gold (XAU/USD)", "symbol": "XAUUSD", "tv": "OANDA:XAUUSD", "yf": "XAUUSD=X", "session": "24H", "badge": "🪙 XAU", "map_key": "globe", "decimals": 2},
-    {"id": "mkt-silver", "title": "Silver (XAG/USD)", "symbol": "XAGUSD", "tv": "OANDA:XAGUSD", "yf": "XAGUSD=X", "session": "24H", "badge": "🥈 XAG", "map_key": "globe", "decimals": 3},
+    {"id": "mkt-silver", "title": "Silver (XAG/USD)", "symbol": "XAGUSD", "tv": "TVC:SILVER", "yf": "XAGUSD=X", "session": "24H", "badge": "🥈 XAG", "map_key": "globe", "decimals": 3},
     {"id": "mkt-oil", "title": "Crude Oil (WTI)", "symbol": "USOIL", "tv": "TVC:USOIL", "yf": "CL=F", "session": "24H", "badge": "🛢️ WTI", "map_key": "globe", "decimals": 2},
     {"id": "mkt-usdbdt", "title": "USD / BDT", "symbol": "USDBDT", "tv": "FX_IDC:USDBDT", "yf": "USDBDT=X", "session": "24H", "badge": "$ / ৳", "map_key": "bd", "decimals": 2},
 ]
@@ -400,6 +401,71 @@ def fetch_all_market_cards_seed():
     return out
 
 
+def fetch_macro_quotes_live():
+    """Fetch fresh provider quotes for the four macro cards only."""
+    configs = [
+        c for c in MACRO_CARDS
+        if c.get("id") in {"mkt-gold", "mkt-silver", "mkt-oil", "mkt-usdbdt"}
+    ]
+    tv_map = fetch_tradingview_scanner_quotes([c["tv"] for c in configs])
+    yf_map = fetch_yahoo_quotes_seed([c["yf"] for c in configs if c.get("yf")])
+    stamp = datetime.now().strftime("%I:%M:%S %p")
+    result = {}
+
+    for cfg in configs:
+        tv_q = tv_map.get(cfg["tv"])
+        yf_q = yf_map.get(cfg.get("yf"))
+        chosen = (
+            tv_q if tv_q and abs(tv_q.get("pct", 999)) <= 35
+            else (yf_q if yf_q and abs(yf_q.get("pct", 999)) <= 35 else None)
+        )
+        result[cfg["id"]] = {
+            "price": chosen["price"] if chosen else None,
+            "prevPrice": chosen["prev_close"] if chosen else None,
+            "diff": chosen["diff"] if chosen else None,
+            "pct": chosen["pct"] if chosen else None,
+            "source": chosen["source"] if chosen else "",
+            "hasLiveQuote": bool(chosen),
+            "updatedAt": stamp if chosen else "",
+        }
+    return result
+
+
+class MacroDashboardHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=BASE_DIR, **kwargs)
+
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/api/macro-quotes":
+            try:
+                payload = json.dumps(fetch_macro_quotes_live()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except Exception as exc:
+                payload = json.dumps({"error": str(exc)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            return
+        super().do_GET()
+
+
+def serve_dashboard_local():
+    host, port = "127.0.0.1", 8769
+    server = ThreadingHTTPServer((host, port), MacroDashboardHandler)
+    url = f"http://{host}:{port}/dashboard.html"
+    print(f"Dashboard server: {url}")
+    print("Macro quote API: /api/macro-quotes")
+    webbrowser.open(url)
+    server.serve_forever()
+
+
 def fetch_top30_us_seed():
     tv_map = fetch_tradingview_scanner_quotes([c["tv"] for c in TOP30_US_MEGA_CAP])
     yf_map = fetch_yahoo_quotes_seed([c["yf"] for c in TOP30_US_MEGA_CAP if c.get("yf")])
@@ -649,8 +715,8 @@ def process_all_pdfs(conn):
     print(f"Processed {len(files)} PDF file(s) into SQLite.")
 
 
-def uniform_market_card(card_cfg):
-    cid = card_cfg["id"]
+def uniform_market_card(card_cfg, element_id=None):
+    cid = element_id or card_cfg["id"]
     title = card_cfg["title"]
     sym = card_cfg["symbol"]
     sess = card_cfg["session"]
@@ -734,6 +800,9 @@ def generate_dashboard(conn):
     })
 
     macro_tv_html = "".join([uniform_market_card(cfg) for cfg in MACRO_CARDS])
+    macro_index_html = ""
+    macro_commodity_html = "".join([uniform_market_card(cfg, "macro-" + cfg["id"]) for cfg in MACRO_CARDS if cfg["id"] in ("mkt-gold", "mkt-silver", "mkt-oil")])
+    macro_fx_html = "".join([uniform_market_card(cfg, "macro-" + cfg["id"]) for cfg in MACRO_CARDS if cfg["id"] == "mkt-usdbdt"])
     index_tv_html = "".join([uniform_market_card(cfg) for cfg in NORTH_AMERICA_CARDS])
     asia_tv_html = "".join([uniform_market_card(cfg) for cfg in ASIA_CARDS])
     europe_tv_html = "".join([uniform_market_card(cfg) for cfg in EUROPE_CARDS])
@@ -1221,9 +1290,17 @@ def generate_dashboard(conn):
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
     margin-bottom: 12px;
   }}
+  .viz-controls {{ display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+  .viz-controls .zoom-btn {{ padding: 5px 8px; font-size: 11.5px; }}
+  .heatmap-viewport {{ overflow: auto; width: 100%; }}
+  #heatmapMatrix {{ transform-origin: top left; }}
+  .zoom-companion {{ max-height: 22vh; overflow: auto; margin-bottom: 12px; }}
+  .zoom-canvas-wrap {{ flex: 1; position: relative; min-height: 0; overflow: auto; }}
+  #zoomCanvas {{ transform-origin: top left; }}
   .card-header h3 {{ margin: 0; font-size: 14.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }}
   .zoom-btn {{
     background: var(--card-2);
@@ -1264,6 +1341,13 @@ def generate_dashboard(conn):
   .bar-track {{ flex: 1; height: 11px; background: var(--card-2); border-radius: 999px; overflow: hidden; }}
   .bar-fill {{ height: 100%; border-radius: 999px; }}
   .controls {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }}
+  .macro-filter-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; }}
+  .macro-filter-field {{ display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 700; }}
+  .macro-filter-field select {{ width: 100%; min-height: 38px; }}
+  .macro-filter-actions {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }}
+  .macro-filter-status {{ margin: 12px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }}
+  .macro-section-toggle {{ margin-left: auto; flex-shrink: 0; }}
+  #tab-macro [data-macro-section] {{ transform-origin: top left; }}
   input, select {{
     background: var(--card-2);
     color: var(--text);
@@ -1405,34 +1489,153 @@ def generate_dashboard(conn):
     </section>
 
     <section id="tab-macro" class="section">
+
       <div class="card">
-        <div class="card-header"><h3>Commodities & FX</h3></div>
-        <div class="grid-4" style="margin-bottom:0;">{macro_tv_html}</div>
+        <div class="card-header"><h2>Macro &amp; Global Markets Intelligence</h2></div>
+        <p>Global Indices &bull; Commodities &bull; FX &bull; Economic Indicators &bull; Market Trends</p>
+        <p>Coverage is being built in stages. Values are shown only when a source and its data can be verified.</p>
       </div>
-      <div class="card">
-        <div class="card-header"><h3>US & North American Benchmarks</h3></div>
-        <div class="grid-4" style="margin-bottom:0;">{index_tv_html}</div>
+
+      <div class="card" id="macro-filter-panel">
+        <div class="card-header"><h3>Macro Intelligence Filters</h3></div>
+        <div class="macro-filter-grid">
+          <label class="macro-filter-field" for="macroRegionFilter">Region
+            <select id="macroRegionFilter">
+              <option value="ALL">All Regions</option>
+              <option value="South Asia">South Asia</option>
+              <option value="North America">North America</option>
+              <option value="Europe">Europe</option>
+              <option value="Latin America">Latin America</option>
+              <option value="East Asia">East Asia</option>
+              <option value="Middle East &amp; Africa">Middle East &amp; Africa</option>
+            </select>
+          </label>
+          <label class="macro-filter-field" for="macroCountryFilter">Country
+            <select id="macroCountryFilter"><option value="ALL">All Countries</option></select>
+          </label>
+          <label class="macro-filter-field" for="macroSectionFilter">Macro Section
+            <select id="macroSectionFilter">
+              <option value="ALL">All 12 Sections</option>
+              <option value="1">1. Global Economic Overview</option>
+              <option value="2">2. Commodity Intelligence</option>
+              <option value="3">3. Futures &amp; Forecast Center</option>
+              <option value="4">4. USD &amp; Currency Intelligence</option>
+              <option value="5">5. Central Bank &amp; Fed Decisions</option>
+              <option value="6">6. Global Bond &amp; Debt Intelligence</option>
+              <option value="7">7. Country &amp; Regional Economic Intelligence</option>
+              <option value="8">8. Bangladesh Economic Intelligence</option>
+              <option value="9">9. Portfolio Intelligence &amp; Investment Impact</option>
+              <option value="10">10. Global Risk &amp; Market Sentiment</option>
+              <option value="11">11. Historical Data &amp; Forecast Engine</option>
+              <option value="12">12. Data Sources &amp; Freshness Monitor</option>
+            </select>
+          </label>
+          <div class="macro-filter-actions">
+            <button class="zoom-btn" type="button" onclick="applyMacroFilters()">Apply Filters</button>
+            <button class="zoom-btn" type="button" onclick="resetMacroFilters()">Reset Filters</button>
+            <button class="zoom-btn" type="button" onclick="setMacroSectionsExpanded(true)">Expand All</button>
+            <button class="zoom-btn" type="button" onclick="setMacroSectionsExpanded(false)">Collapse All</button>
+          </div>
+        </div>
+        <p class="macro-filter-status" id="macroFilterStatus" role="status" aria-live="polite">Coverage selection only. Verified country-level economic series are not connected.</p>
       </div>
-      <div class="card">
-        <div class="card-header"><h3>Asia Markets — KOSPI, Taiwan, Hong Kong & China</h3></div>
-        <div class="grid-4" style="margin-bottom:0;">{asia_tv_html}</div>
+
+      <div class="card" data-macro-section="1">
+        <div class="card-header"><h3>1. Global Economic Overview</h3></div>
+        <p>UNAVAILABLE ? Verified global macroeconomic series are not yet connected.</p>
+        <p>Planned coverage: GDP, inflation, employment, policy rates and economic growth.</p>
       </div>
-      <div class="card">
-        <div class="card-header"><h3>Europe Markets — FTSE 100, DAX, CAC 40 & EURO STOXX 50</h3></div>
-        <div class="grid-4" style="margin-bottom:0;">{europe_tv_html}</div>
+
+      <div class="card" data-macro-section="2">
+        <div class="card-header"><h3>2. Commodity Intelligence</h3></div>
+        <p>Existing configured commodity cards are retained. Provider observation timestamps are not independently verified.</p>
+        <div class="grid-4">
+          {macro_commodity_html}
+          <div class="card"><h3>Brent Crude Oil</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+        </div>
       </div>
-      <div class="card">
-        <div class="card-header"><h3>Latin America Markets — IBOVESPA, IPC, IPSA & MERVAL</h3></div>
-        <div class="grid-4" style="margin-bottom:0;">{latam_tv_html}</div>
+
+      <div class="card" data-macro-section="3">
+        <div class="card-header"><h3>3. Futures &amp; Forecast Center</h3></div>
+        <p>NOT CONNECTED ? Verified exchange-listed futures contracts and forecast sources have not yet been integrated.</p>
+        <p>Futures, published forecasts, internal models and scenarios will be kept separate.</p>
       </div>
+
+      <div class="card" data-macro-section="4">
+        <div class="card-header"><h3>4. USD &amp; Currency Intelligence</h3></div>
+        <p>Existing USD/BDT card is retained. Other currency pairs remain unavailable until verified feeds are connected.</p>
+        <div class="grid-4">
+          {macro_fx_html}
+          <div class="card"><h3>USD/CAD</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+          <div class="card"><h3>EUR/USD</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+          <div class="card"><h3>GBP/USD</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+          <div class="card"><h3>USD/JPY</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+          <div class="card"><h3>US Dollar Index (DXY)</h3><h2>UNAVAILABLE</h2><p>Verified provider feed not connected</p></div>
+        </div>
+      </div>
+
+      <div class="card" data-macro-section="5">
+        <div class="card-header"><h3>5. Central Bank &amp; Fed Decision Intelligence</h3></div>
+        <p>NOT CONNECTED ? Official central-bank decisions, policy statements and rate history are not yet integrated.</p>
+      </div>
+
+      <div class="card" data-macro-section="6">
+        <div class="card-header"><h3>6. Global Bond &amp; Debt Intelligence</h3></div>
+        <p>NOT CONNECTED ? Verified government bond yields, yield curves and debt series are not yet integrated.</p>
+      </div>
+
+      <div class="card" data-macro-section="7">
+        <div class="card-header"><h3>7. Country &amp; Regional Economic Intelligence</h3></div>
+        <p>NOT CONNECTED ? Country-level comparisons require verified official data and confirmed series coverage.</p>
+        <p>The planned country list represents target coverage, not confirmed data availability.</p>
+      </div>
+
+      <div class="card" data-macro-section="8">
+        <div class="card-header"><h3>8. Bangladesh Economic Intelligence</h3></div>
+        <p>NOT CONNECTED ? Verified Bangladesh macroeconomic indicators and official source series are not yet integrated.</p>
+      </div>
+
+      <div class="card" data-macro-section="9">
+        <div class="card-header"><h3>9. Portfolio Intelligence &amp; Investment Impact</h3></div>
+        <p>NOT CONNECTED ? Portfolio exposure analysis is pending actual database schema inspection and verified instrument mapping.</p>
+        <p>No company sector, country exposure or portfolio impact has been assumed.</p>
+      </div>
+
+      <div class="card" data-macro-section="10">
+        <div class="card-header"><h3>10. Global Risk &amp; Market Sentiment</h3></div>
+        <p>NOT CONNECTED ? Verified global risk indicators and sourced market sentiment data are not yet integrated.</p>
+      </div>
+
+      <div class="card" data-macro-section="11">
+        <div class="card-header"><h3>11. Historical Data &amp; Forecast Engine</h3></div>
+        <p>NOT CONNECTED ? Verified historical series are required before charts, comparisons or forecast calculations can be presented.</p>
+        <p>Actual observations, forecasts and scenarios will remain clearly distinguished.</p>
+      </div>
+
+      <div class="card" data-macro-section="12">
+        <div class="card-header"><h3>12. Data Sources &amp; Freshness Monitor</h3></div>
+        <div class="grid-4">
+          <div class="card"><h3>Configured Quote Endpoint</h3><h2>EXISTS</h2><p>/api/macro-quotes</p></div>
+          <div class="card"><h3>Provider Observation Time</h3><h2>UNVERIFIED</h2><p>Not independently confirmed</p></div>
+          <div class="card"><h3>Historical / Official Sources</h3><h2>NOT CONNECTED</h2><p>Integration pending</p></div>
+          <div class="card"><h3>Data Quality</h3><h2>NOT VERIFIED</h2><p>Source-level validation pending</p></div>
+        </div>
+        <p>Local fetch time is not treated as provider observation time. A configured endpoint does not by itself prove a verified live feed.</p>
+      </div>
+
     </section>
 
     <section id="tab-heatmap" class="section">
       <div class="card">
         <div class="card-header">
           <h3>Portfolio Return & Weight Heatmap (Size = Weight %, Color = % Return)</h3>
+          <div class="viz-controls" id="heatmapZoomControls">
+            <button class="zoom-btn" type="button" onclick="changeHeatmapZoom(0.1)">Zoom +</button>
+            <button class="zoom-btn" type="button" onclick="changeHeatmapZoom(-0.1)">Zoom −</button>
+            <button class="zoom-btn" type="button" onclick="resetHeatmapZoom()">Reset</button>
+          </div>
         </div>
-        <div class="heatmap-matrix" id="heatmapMatrix"></div>
+        <div class="heatmap-viewport"><div class="heatmap-matrix" id="heatmapMatrix"></div></div>
       </div>
       <div class="grid-2">
         <div class="card">
@@ -1472,7 +1675,7 @@ def generate_dashboard(conn):
             <thead>
               <tr>
                 <th>Instrument</th><th>Category</th><th>Qty</th><th>Avg Cost</th>
-                <th>Mkt Rate</th><th>Daily Chg %</th><th>Price Gap %</th><th>Total Cost</th>
+                <th>Mkt Rate</th><th>Change vs Previous Statement %</th><th>Price Gap %</th><th>Total Cost</th>
                 <th>Mkt Value</th><th>Gain / Loss</th><th>Return %</th><th>Weight %</th>
               </tr>
             </thead>
@@ -1500,10 +1703,13 @@ def generate_dashboard(conn):
     <div class="zoom-bar">
       <h2 id="zoomTitle">Expanded Chart</h2>
       <div class="zoom-actions">
-        <button class="zoom-btn" onclick="resetZoomScale()">Zoom In (Normal View)</button>
+        <button class="zoom-btn" type="button" onclick="changeModalZoom(0.1)">Zoom +</button>
+        <button class="zoom-btn" type="button" onclick="changeModalZoom(-0.1)">Zoom −</button>
+        <button class="zoom-btn" type="button" onclick="resetZoomScale()">Reset</button>
         <button class="zoom-btn" onclick="closeZoom()">Close (X)</button>
       </div>
     </div>
+    <div class="zoom-companion" id="zoomCompanion"></div>
     <div class="zoom-canvas-wrap">
       <canvas id="zoomCanvas"></canvas>
     </div>
@@ -1718,10 +1924,38 @@ function applyNumberColorOnly(priceEl, isOpen, moveDir) {{
   priceEl.classList.add(moveDir === "up" ? "move-up" : "move-down");
 }}
 
+async function syncMacroCards() {{
+  const ids = ["mkt-gold", "mkt-silver", "mkt-oil", "mkt-usdbdt"];
+  try {{
+    const response = await fetch("/api/macro-quotes?_t=" + Date.now(), {{ cache: "no-store" }});
+    if (!response.ok) throw new Error("Macro API unavailable");
+    const quotes = await response.json();
+
+    ids.forEach(id => {{
+      const old = marketQuoteState[id] || {{ id }};
+      const q = quotes[id] || {{}};
+      marketQuoteState[id] = {{
+        ...old,
+        ...q,
+        id,
+        hasLiveQuote: q.hasLiveQuote === true && Number(q.price) > 0,
+        price: q.hasLiveQuote === true ? q.price : null
+      }};
+    }});
+  }} catch (_) {{
+    ids.forEach(id => {{
+      const old = marketQuoteState[id] || {{ id }};
+      marketQuoteState[id] = {{ ...old, price: null, hasLiveQuote: false, updatedAt: "" }};
+    }});
+  }}
+  paintAllMarketCards();
+}}
+
 function paintAllMarketCards() {{
   Object.values(marketQuoteState).forEach(st => {{
-    const cardEl = document.getElementById(st.id);
-    if (!cardEl) return;
+    const cardEls = [document.getElementById(st.id), document.getElementById("macro-" + st.id)].filter(Boolean);
+    if (!cardEls.length) return;
+    cardEls.forEach(cardEl => {{
     const priceEl = cardEl.querySelector('[data-role="price"]');
     const deltaEl = cardEl.querySelector('[data-role="delta"]');
     const metaEl = cardEl.querySelector('[data-role="meta"]');
@@ -1730,10 +1964,11 @@ function paintAllMarketCards() {{
 
     const cur = Number(st.price);
     if (!st.hasLiveQuote || !Number.isFinite(cur) || cur <= 0) {{
-      priceEl.innerText = "SYNCING...";
-      deltaEl.innerText = isOpen ? "Awaiting live tick" : "Awaiting last close";
+      const isMacro = ["mkt-gold", "mkt-silver", "mkt-oil", "mkt-usdbdt"].includes(st.id);
+      priceEl.innerText = isMacro ? "UNAVAILABLE" : "SYNCING...";
+      deltaEl.innerText = isMacro ? "No verified provider quote" : (isOpen ? "Awaiting live tick" : "Awaiting last close");
       deltaEl.className = "idx-delta-val sync";
-      metaEl.innerText = isOpen ? "LIVE" : "CLOSED";
+      metaEl.innerText = isMacro ? "NO LIVE FEED" : (isOpen ? "OPEN - NO VERIFIED QUOTE" : "CLOSED - NO VERIFIED LAST CLOSE");
       applyNumberColorOnly(priceEl, false, "");
       return;
     }}
@@ -1746,9 +1981,10 @@ function paintAllMarketCards() {{
     priceEl.innerText = cur.toLocaleString("en-US", {{ minimumFractionDigits: dec, maximumFractionDigits: dec }});
     deltaEl.innerText = `${{isUp ? "+" : ""}}${{diffVal.toFixed(dec)}} (${{isUp ? "+" : ""}}${{pctVal.toFixed(2)}}%)`;
     deltaEl.className = `idx-delta-val ${{isUp ? "up" : "down"}}`;
-    metaEl.innerText = st.updatedAt ? `${{isOpen ? "LIVE" : "CLOSED"}} • ${{st.updatedAt}}` : (isOpen ? "LIVE" : "CLOSED");
+    metaEl.innerText = st.updatedAt ? `FETCHED ${{st.updatedAt}} | PROVIDER TIME UNVERIFIED` : "PROVIDER TIME UNVERIFIED";
 
     applyNumberColorOnly(priceEl, isOpen, isOpen ? activeDir : "");
+    }});
   }});
 }}
 
@@ -1756,7 +1992,7 @@ async function syncAllMarketCards() {{
   if (isSyncingMarketCards) return;
   isSyncingMarketCards = true;
   try {{
-    const liveEntries = Object.entries(marketQuoteState).filter(([, st]) => isMarketOpenNow(st.session || "US"));
+    const liveEntries = Object.entries(marketQuoteState).filter(([, st]) => !["mkt-gold", "mkt-silver", "mkt-oil", "mkt-usdbdt"].includes(st.id) && isMarketOpenNow(st.session || "US"));
     if (!liveEntries.length) {{
       paintAllMarketCards();
       return;
@@ -1814,6 +2050,8 @@ async function syncAllMarketCards() {{
 paintAllMarketCards();
 syncAllMarketCards();
 setInterval(syncAllMarketCards, 2000);
+syncMacroCards();
+setInterval(syncMacroCards, 15000);
 
 const newsTrack = document.getElementById("newsTrack");
 const newsBadge = document.getElementById("newsBadge");
@@ -1970,6 +2208,112 @@ function showTab(tabId, btn) {{
   document.getElementById("tab-" + tabId).classList.add("active");
   if (btn) btn.classList.add("active");
 }}
+
+const MACRO_COUNTRIES_BY_REGION = {{
+  "South Asia": ["Bangladesh", "India", "Pakistan", "Sri Lanka", "Nepal"],
+  "North America": ["United States", "Canada", "Mexico"],
+  "Europe": ["United Kingdom", "Germany", "France"],
+  "Latin America": ["Brazil"],
+  "East Asia": ["Japan", "Hong Kong", "China"],
+  "Middle East & Africa": ["Saudi Arabia", "United Arab Emirates", "South Africa", "Egypt"]
+}};
+
+function updateMacroCountryOptions() {{
+  const regionSelect = document.getElementById("macroRegionFilter");
+  const countrySelect = document.getElementById("macroCountryFilter");
+  if (!regionSelect || !countrySelect) return;
+  const region = regionSelect.value;
+  const countries = region === "ALL"
+    ? Object.values(MACRO_COUNTRIES_BY_REGION).flat()
+    : (MACRO_COUNTRIES_BY_REGION[region] || []);
+  countrySelect.replaceChildren(new Option("All Countries", "ALL"));
+  countries.forEach(country => countrySelect.add(new Option(country, country)));
+}}
+
+function applyMacroFilters() {{
+  const region = document.getElementById("macroRegionFilter").value;
+  const country = document.getElementById("macroCountryFilter").value;
+  const section = document.getElementById("macroSectionFilter").value;
+  const cards = document.querySelectorAll('#tab-macro [data-macro-section]');
+  let visible = 0;
+  cards.forEach(card => {{
+    const show = section === "ALL" || card.dataset.macroSection === section;
+    card.hidden = !show;
+    if (show) visible += 1;
+  }});
+  const regionLabel = region === "ALL" ? "All Regions" : region;
+  const countryLabel = country === "ALL" ? "All Countries" : country;
+  const coverageNote = (region === "ALL" && country === "ALL")
+    ? "No geographic target selected."
+    : `Coverage target: ${{regionLabel}} / ${{countryLabel}}. This does not filter economic data because verified country-level series are not connected.`;
+  const sectionNote = section === "ALL" ? "All 12 Macro sections shown." : `Section ${{section}} shown.`;
+  document.getElementById("macroFilterStatus").textContent = `${{coverageNote}} ${{sectionNote}} Visible sections: ${{visible}}/12.`;
+}}
+
+function resetMacroFilters() {{
+  document.getElementById("macroRegionFilter").value = "ALL";
+  updateMacroCountryOptions();
+  document.getElementById("macroCountryFilter").value = "ALL";
+  document.getElementById("macroSectionFilter").value = "ALL";
+  applyMacroFilters();
+}}
+
+document.getElementById("macroRegionFilter").addEventListener("change", () => {{
+  updateMacroCountryOptions();
+  document.getElementById("macroFilterStatus").textContent = "Country list updated for the selected region. Apply Filters to confirm the selection. Country-level data is not connected.";
+}});
+updateMacroCountryOptions();
+applyMacroFilters();
+function setMacroSectionExpanded(card, expanded) {{
+  const body = card.querySelector(":scope > .macro-section-body");
+  const button = card.querySelector(":scope > .card-header .macro-section-toggle");
+  if (!body || !button) return;
+
+  body.hidden = !expanded;
+  button.textContent = expanded ? "Collapse" : "Expand";
+  button.setAttribute("aria-expanded", String(expanded));
+}}
+
+function setMacroSectionsExpanded(expanded) {{
+  document.querySelectorAll('#tab-macro [data-macro-section]').forEach(card => {{
+    setMacroSectionExpanded(card, expanded);
+  }});
+}}
+
+function initializeMacroSectionControls() {{
+  const cards = document.querySelectorAll('#tab-macro [data-macro-section]');
+
+  cards.forEach(card => {{
+    const header = card.querySelector(":scope > .card-header");
+    if (!header || card.querySelector(":scope > .macro-section-body")) return;
+
+    const body = document.createElement("div");
+    body.className = "macro-section-body";
+    body.id = "macro-section-body-" + card.dataset.macroSection;
+
+    Array.from(card.childNodes).forEach(node => {{
+      if (node !== header) body.appendChild(node);
+    }});
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "zoom-btn macro-section-toggle";
+    button.textContent = "Collapse";
+    button.setAttribute("aria-controls", body.id);
+    button.setAttribute("aria-expanded", "true");
+
+    button.addEventListener("click", () => {{
+      setMacroSectionExpanded(card, body.hidden);
+    }});
+
+    header.appendChild(button);
+    card.appendChild(body);
+  }});
+
+  setMacroSectionsExpanded(true);
+}}
+
+initializeMacroSectionControls();
 
 function getCityHour(timeZone) {{
   const parts = new Intl.DateTimeFormat("en-US", {{ timeZone, hour: "numeric", hour12: false }}).formatToParts(new Date());
@@ -2204,7 +2548,7 @@ renderTable();
 document.getElementById("cap-kpi-row").innerHTML = [
   {{ t: "Net Deposit", v: fmt(latest.net_deposit), s: "Cumulative", c: "" }},
   {{ t: "Ledger Balance", v: fmt(latest.ledger_balance), s: "Cash / Ledger", c: latest.ledger_balance >= 0 ? "pos" : "neg" }},
-  {{ t: "Total Equity", v: fmt(latest.total_equity), s: "Account Equity", c: "" }},
+  {{ t: "Total Equity", v: fmt(latest.equity), s: "Account Equity", c: "" }},
   {{ t: "Dividend Receivable", v: fmt(latest.dividend_receivable), s: "Declared Cash Div.", c: "pos" }}
 ].map(k => `<div class="card"><h3>${{k.t}}</h3><div class="kpi-val ${{k.c}}">${{k.v}}</div><div class="kpi-sub">${{k.s}}</div></div>`).join("");
 
@@ -2214,17 +2558,78 @@ registerChart("capitalChart", {{
     labels: snaps.map(s => s.stmt_date),
     datasets: [
       {{ label: "Net Deposit", data: snaps.map(s => s.net_deposit), borderColor: "#818cf8", tension: 0.25 }},
-      {{ label: "Total Equity", data: snaps.map(s => s.total_equity), borderColor: "#22c55e", tension: 0.25 }}
+      {{ label: "Total Equity", data: snaps.map(s => s.equity), borderColor: "#22c55e", tension: 0.25 }}
     ]
   }},
   options: {{ responsive: true, maintainAspectRatio: true, plugins: {{ legend: {{ labels: {{ color: "#e2e8f0", font: {{ size: 13 }} }} }} }}, scales: {{ x: {{ ticks: {{ color: "#94a3b8", font: {{ size: 12.5 }} }} }}, y: {{ ticks: {{ color: "#94a3b8", font: {{ size: 12.5 }} }} }} }} }}
 }});
+
+const chartZoomLevels = {{}};
+let heatmapZoomLevel = 1;
+let modalZoomLevel = 1;
+let activeZoomChartId = null;
+
+function setVisualZoom(element, level) {{
+  if (!element) return;
+  element.style.zoom = String(level);
+}}
+
+function changeChartZoom(chartId, delta) {{
+  const canvas = document.getElementById(chartId);
+  if (!canvas) return;
+  const next = Math.max(0.6, Math.min(2.0, Math.round(((chartZoomLevels[chartId] || 1) + delta) * 10) / 10));
+  chartZoomLevels[chartId] = next;
+  setVisualZoom(canvas, next);
+}}
+
+function resetChartZoom(chartId) {{
+  chartZoomLevels[chartId] = 1;
+  setVisualZoom(document.getElementById(chartId), 1);
+}}
+
+function changeHeatmapZoom(delta) {{
+  heatmapZoomLevel = Math.max(0.6, Math.min(2.0, Math.round((heatmapZoomLevel + delta) * 10) / 10));
+  setVisualZoom(document.getElementById("heatmapMatrix"), heatmapZoomLevel);
+}}
+
+function resetHeatmapZoom() {{
+  heatmapZoomLevel = 1;
+  setVisualZoom(document.getElementById("heatmapMatrix"), 1);
+}}
+
+function installVisualizationControls() {{
+  const chartIds = ["trendChart", "gainChart", "allocChart", "stockChart", "moversChart", "segmentChart", "capitalChart"];
+  chartIds.forEach(chartId => {{
+    const canvas = document.getElementById(chartId);
+    const card = canvas?.closest(".card");
+    const header = card?.querySelector(":scope > .card-header");
+    if (!canvas || !header || header.querySelector(`[data-chart-controls="${{chartId}}"]`)) return;
+    const group = document.createElement("div");
+    group.className = "viz-controls";
+    group.dataset.chartControls = chartId;
+    group.innerHTML = `<button class="zoom-btn" type="button" onclick="changeChartZoom('${{chartId}}',0.1)">Zoom +</button><button class="zoom-btn" type="button" onclick="changeChartZoom('${{chartId}}',-0.1)">Zoom −</button><button class="zoom-btn" type="button" onclick="resetChartZoom('${{chartId}}')">Reset</button>`;
+    header.insertBefore(group, header.querySelector(".zoom-btn"));
+  }});
+}}
+
+function changeModalZoom(delta) {{
+  if (!zoomChartInstance) return;
+  modalZoomLevel = Math.max(0.6, Math.min(2.0, Math.round((modalZoomLevel + delta) * 10) / 10));
+  setVisualZoom(document.getElementById("zoomCanvas"), modalZoomLevel);
+}}
+
+installVisualizationControls();
 
 function openZoom(chartId, title) {{
   const src = chartsMap[chartId];
   if (!src) return;
   document.getElementById("zoomTitle").innerText = title;
   document.getElementById("zoomModal").classList.add("open");
+  activeZoomChartId = chartId;
+  modalZoomLevel = 1;
+  setVisualZoom(document.getElementById("zoomCanvas"), 1);
+  const companion = document.getElementById("zoomCompanion");
+  companion.innerHTML = chartId === "moversChart" ? document.getElementById("moversList").innerHTML : (chartId === "segmentChart" ? document.getElementById("segmentSummary").innerHTML : "");
 
   const zCtx = document.getElementById("zoomCanvas").getContext("2d");
   if (zoomChartInstance) zoomChartInstance.destroy();
@@ -2244,12 +2649,15 @@ function openZoom(chartId, title) {{
 }}
 
 function resetZoomScale() {{
-  if (!zoomChartInstance) return;
-  zoomChartInstance.update();
+  modalZoomLevel = 1;
+  setVisualZoom(document.getElementById("zoomCanvas"), 1);
+  if (zoomChartInstance) zoomChartInstance.update();
 }}
 
 function closeZoom() {{
   document.getElementById("zoomModal").classList.remove("open");
+  document.getElementById("zoomCompanion").innerHTML = "";
+  activeZoomChartId = null;
   if (zoomChartInstance) {{
     zoomChartInstance.destroy();
     zoomChartInstance = null;
@@ -2262,7 +2670,7 @@ function closeZoom() {{
     with open(HTML_PATH, "w", encoding="utf-8") as f:
         f.write(html)
     print(f"Dashboard generated: {HTML_PATH}")
-    webbrowser.open("file://" + HTML_PATH)
+    print("Dashboard HTML ready for local server.")
 
 
 if __name__ == "__main__":
@@ -2273,3 +2681,4 @@ if __name__ == "__main__":
     process_all_pdfs(conn)
     generate_dashboard(conn)
     conn.close()
+    serve_dashboard_local()
