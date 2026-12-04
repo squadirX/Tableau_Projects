@@ -427,6 +427,8 @@ def fetch_macro_quotes_live():
             "source": chosen["source"] if chosen else "",
             "hasLiveQuote": bool(chosen),
             "updatedAt": stamp if chosen else "",
+            "providerTimestamp": None,
+            "freshnessStatus": "NOT_VERIFIED" if chosen else "UNAVAILABLE",
         }
     return result
 
@@ -1945,7 +1947,7 @@ async function syncMacroCards() {{
   }} catch (_) {{
     ids.forEach(id => {{
       const old = marketQuoteState[id] || {{ id }};
-      marketQuoteState[id] = {{ ...old, price: null, hasLiveQuote: false, updatedAt: "" }};
+      marketQuoteState[id] = {{ ...old, price: null, hasLiveQuote: false, updatedAt: "", providerTimestamp: null, freshnessStatus: "UNAVAILABLE" }};
     }});
   }}
   paintAllMarketCards();
@@ -1981,7 +1983,7 @@ function paintAllMarketCards() {{
     priceEl.innerText = cur.toLocaleString("en-US", {{ minimumFractionDigits: dec, maximumFractionDigits: dec }});
     deltaEl.innerText = `${{isUp ? "+" : ""}}${{diffVal.toFixed(dec)}} (${{isUp ? "+" : ""}}${{pctVal.toFixed(2)}}%)`;
     deltaEl.className = `idx-delta-val ${{isUp ? "up" : "down"}}`;
-    metaEl.innerText = st.updatedAt ? `FETCHED ${{st.updatedAt}} | PROVIDER TIME UNVERIFIED` : "PROVIDER TIME UNVERIFIED";
+    metaEl.innerText = st.hasLiveQuote ? `SOURCE: ${{st.source || "UNKNOWN"}} | FETCHED: ${{st.updatedAt || "TIME UNAVAILABLE"}} | PROVIDER TIME: NOT VERIFIED` : "UNAVAILABLE | NO VERIFIED PROVIDER QUOTE";
 
     applyNumberColorOnly(priceEl, isOpen, isOpen ? activeDir : "");
     }});
